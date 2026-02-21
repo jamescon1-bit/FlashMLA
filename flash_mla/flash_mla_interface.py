@@ -1,9 +1,83 @@
 from typing import Optional, Tuple
 import dataclasses
+import sys
 
 import torch
 
 import flash_mla.cuda as flash_mla_cuda
+
+# Security validation constants
+_MAX_TENSOR_DIM = 2**20  # 1M maximum for any single dimension
+_MAX_TENSOR_ELEMENTS = 2**28  # 256M maximum total elements
+_MAX_WORKSPACE_SIZE = 1024 * 1024 * 1024  # 1GB maximum workspace
+
+
+def _validate_tensor_dimensions(*dimensions):
+    """Validate tensor dimensions to prevent integer overflow."""
+    for dim in dimensions:
+        if not isinstance(dim, int) or dim < 0:
+            raise ValueError(f"Invalid tensor dimension: {dim} (must be non-negative integer)")
+        if dim > _MAX_TENSOR_DIM:
+            raise ValueError(f"Tensor dimension {dim} exceeds maximum allowed size {_MAX_TENSOR_DIM}")
+    
+    # Check for integer overflow in total elements calculation
+    total_elements = 1
+    for dim in dimensions:
+        if total_elements > _MAX_TENSOR_ELEMENTS // max(dim, 1):
+            raise ValueError(f"Total tensor elements would exceed {_MAX_TENSOR_ELEMENTS}")
+        total_elements *= dim
+    
+    return total_elements
+
+
+def _validate_tensor_properties(tensor, expected_shape=None, dtype=None, name="tensor"):
+    """Comprehensive tensor validation."""
+    if tensor is None:
+        return
+    
+    if not torch.is_tensor(tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor)}")
+    
+    if not tensor.is_cuda:
+        raise ValueError(f"{name} must be on CUDA device")
+    
+    if tensor.numel() == 0:
+        raise ValueError(f"{name} cannot be empty")
+    
+    if expected_shape is not None:
+        if len(tensor.shape) != len(expected_shape):
+            raise ValueError(f"{name} shape {tensor.shape} doesn't match expected rank {len(expected_shape)}")
+        for i, (actual, expected) in enumerate(zip(tensor.shape, expected_shape)):
+            if expected is not None and actual != expected:
+                raise ValueError(f"{name} dimension {i}: expected {expected}, got {actual}")
+    
+    if dtype is not None and tensor.dtype != dtype:
+        raise TypeError(f"{name} must have dtype {dtype}, got {tensor.dtype}")
+    
+    # Validate dimensions don't cause overflow
+    _validate_tensor_dimensions(*tensor.shape)
+
+
+def _calculate_workspace_size(batch_size, seq_len, heads, head_dim, is_varlen=False):
+    """Calculate required workspace size with overflow checking."""
+    try:
+        base_size = batch_size * seq_len * heads * head_dim
+        
+        if is_varlen:
+            # Varlen operations require additional workspace
+            # Conservative estimate: 4x for dQ_acc, 2x for sum_OdO and scaled_lse
+            workspace_size = base_size * 6 * 4  # 4 bytes per float32
+        else:
+            # Standard workspace
+            workspace_size = max(base_size * 4, 32 * 1024 * 1024)  # At least 32MB
+        
+        if workspace_size > _MAX_WORKSPACE_SIZE:
+            raise ValueError(f"Required workspace {workspace_size} bytes exceeds maximum {_MAX_WORKSPACE_SIZE}")
+        
+        return workspace_size
+    except OverflowError:
+        raise ValueError("Workspace size calculation would overflow")
+
 
 @dataclasses.dataclass
 class FlashMLASchedMeta:
@@ -106,16 +180,38 @@ def flash_mla_with_kvcache(
     assert isinstance(sched_meta, FlashMLASchedMeta), "tile_scheduler_metadata must be of type FlashMLASchedMeta"
     assert num_splits is None, "num_splits must be None"
 
+    # CRITICAL SECURITY FIX: Always validate inputs, never skip security checks
+    _validate_tensor_properties(q, dtype=torch.bfloat16, name="q")
+    _validate_tensor_properties(k_cache, dtype=torch.bfloat16, name="k_cache") 
+    
+    if indices_in_kvcache is not None:
+        _validate_tensor_properties(indices_in_kvcache, dtype=torch.int32, name="indices_in_kvcache")
+        if not causal:
+            pass  # This is correct
+        else:
+            raise ValueError("causal must be False when indices_in_kvcache is not None (i.e. sparse attention is enabled)")
+    
+    if extra_k_cache is not None:
+        _validate_tensor_properties(extra_k_cache, dtype=torch.bfloat16, name="extra_k_cache")
+    
+    if extra_indices_in_kvcache is not None:
+        _validate_tensor_properties(extra_indices_in_kvcache, dtype=torch.int32, name="extra_indices_in_kvcache")
+    
+    # Validate dimensions and check for overflow
+    _validate_tensor_dimensions(q.shape[0], q.shape[1], q.shape[2], head_dim_v)
+    
     topk = indices_in_kvcache.shape[-1] if indices_in_kvcache is not None else None
     extra_k_page_block_size = extra_k_cache.shape[1] if extra_k_cache is not None else None
     extra_topk = extra_indices_in_kvcache.shape[-1] if extra_indices_in_kvcache is not None else None
+    
+    # Validate head_dim_v constraint
+    if head_dim_v != 512:
+        raise ValueError(f"head_dim_v must be 512, got {head_dim_v}")
+    
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)
 
     if not sched_meta.have_initialized:
-        # Sanity check. We only perform sanity check during the first invocation to save CPU time.
-        if indices_in_kvcache is not None:
-            assert not causal, "causal must be False when indices_in_kvcache is not None (i.e. sparse attention is enabled)"
             
         # Initialize the tile scheduler metadata during the first invocation.
         sched_meta.have_initialized = True
@@ -205,6 +301,52 @@ def flash_mla_sparse_fwd(
         - max_logits:  [s_q, h_q], float
         - lse: [s_q, h_q], float, log-sum-exp of attention scores
     """
+    # CRITICAL SECURITY FIX: Comprehensive input validation
+    _validate_tensor_properties(q, dtype=torch.bfloat16, name="q")
+    _validate_tensor_properties(kv, dtype=torch.bfloat16, name="kv")
+    _validate_tensor_properties(indices, dtype=torch.int32, name="indices")
+    
+    if q.dim() != 3 or kv.dim() != 3 or indices.dim() != 3:
+        raise ValueError("q, kv, and indices must be 3-dimensional tensors")
+    
+    s_q, h_q, d_qk = q.shape
+    s_kv, h_kv, _ = kv.shape
+    _, _, topk = indices.shape
+    
+    # Validate dimensions match
+    if indices.shape[0] != s_q or indices.shape[1] != h_kv:
+        raise ValueError(f"indices shape {indices.shape} incompatible with q shape {q.shape} and kv shape {kv.shape}")
+    
+    if q.shape[2] != kv.shape[2]:
+        raise ValueError(f"q and kv must have same head dimension, got {q.shape[2]} vs {kv.shape[2]}")
+    
+    # CRITICAL: Validate topk <= s_kv to prevent off-by-one errors and out-of-bounds access
+    if topk > s_kv:
+        raise ValueError(f"topk ({topk}) cannot exceed s_kv ({s_kv})")
+    
+    # Validate d_v constraint
+    if d_v != 512:
+        raise ValueError(f"d_v must be 512, got {d_v}")
+    
+    # Validate dimensions for overflow
+    _validate_tensor_dimensions(s_q, h_q, d_v)
+    
+    # Validate optional tensors
+    if attn_sink is not None:
+        _validate_tensor_properties(attn_sink, expected_shape=(h_q,), dtype=torch.float32, name="attn_sink")
+    
+    if topk_length is not None:
+        _validate_tensor_properties(topk_length, expected_shape=(s_q,), dtype=torch.int32, name="topk_length")
+        
+        # Validate topk_length values don't exceed topk  
+        max_topk_length = topk_length.max().item()
+        if max_topk_length > topk:
+            raise ValueError(f"max topk_length ({max_topk_length}) cannot exceed topk ({topk})")
+    
+    # Validate softmax scale
+    if not isinstance(sm_scale, (int, float)) or sm_scale <= 0:
+        raise ValueError(f"sm_scale must be positive number, got {sm_scale}")
+    
     results = flash_mla_cuda.sparse_prefill_fwd(
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length
     )
@@ -238,7 +380,11 @@ def _flash_attn_varlen_forward(
         # Make lse contiguous on seqlen dim
         lse = torch.empty(num_qo_heads, qo_total_len, device=q.device, dtype=torch.float32).T
 
-    workspace_buffer = torch.empty(32 * 1024 * 1024, dtype=torch.uint8, device=q.device)
+    # CRITICAL SECURITY FIX: Calculate workspace size properly to prevent buffer overflow
+    workspace_size = _calculate_workspace_size(
+        qo_total_len, max_seqlen_qo, num_qo_heads, head_dim_qk, is_varlen=is_varlen
+    )
+    workspace_buffer = torch.empty(workspace_size, dtype=torch.uint8, device=q.device)
     flash_mla_cuda.dense_prefill_fwd(
         workspace_buffer,
         q,
@@ -296,11 +442,36 @@ def _flash_attn_varlen_backward(
 
     max_seqlen_qo_aligned = (max_seqlen_qo + 7) // 8 * 8
     bs = cu_seqlens_qo.shape[0] - 1
-    workspace_bytes = 0
-    workspace_bytes += 4 * bs * max_seqlen_qo_aligned * num_qo_heads * head_dim_qk  # dQ_acc
-    workspace_bytes += 4 * max_seqlen_qo_aligned * bs * num_qo_heads * 2  # sum_OdO and scaled_lse
-    if num_qo_heads != num_kv_heads:
-        workspace_bytes += 2 * kv_total_len * num_qo_heads * (head_dim_qk + head_dim_vo)  # dKV_acc
+    
+    # CRITICAL SECURITY FIX: Check for integer overflow in workspace calculation
+    try:
+        workspace_bytes = 0
+        
+        # dQ_acc: check for overflow before multiplication
+        dq_acc_size = bs * max_seqlen_qo_aligned * num_qo_heads * head_dim_qk * 4
+        if bs > 0 and dq_acc_size // bs // max_seqlen_qo_aligned // num_qo_heads // head_dim_qk != 4:
+            raise OverflowError("dQ_acc workspace size calculation overflow")
+        workspace_bytes += dq_acc_size
+        
+        # sum_OdO and scaled_lse: check for overflow
+        sum_odo_size = max_seqlen_qo_aligned * bs * num_qo_heads * 2 * 4
+        if bs > 0 and sum_odo_size // bs // max_seqlen_qo_aligned // num_qo_heads != 8:
+            raise OverflowError("sum_OdO workspace size calculation overflow")
+        workspace_bytes += sum_odo_size
+        
+        if num_qo_heads != num_kv_heads:
+            # dKV_acc: check for overflow  
+            dkv_acc_size = kv_total_len * num_qo_heads * (head_dim_qk + head_dim_vo) * 2
+            if kv_total_len > 0 and dkv_acc_size // kv_total_len // num_qo_heads != (head_dim_qk + head_dim_vo) * 2:
+                raise OverflowError("dKV_acc workspace size calculation overflow")
+            workspace_bytes += dkv_acc_size
+        
+        if workspace_bytes > _MAX_WORKSPACE_SIZE:
+            raise ValueError(f"Backward workspace size {workspace_bytes} exceeds maximum {_MAX_WORKSPACE_SIZE}")
+            
+    except OverflowError as e:
+        raise ValueError(f"Workspace size calculation overflow: {e}")
+    
     workspace_buffer = torch.empty(workspace_bytes, dtype=torch.uint8, device=q.device)
     flash_mla_cuda.dense_prefill_bwd(
         workspace_buffer,

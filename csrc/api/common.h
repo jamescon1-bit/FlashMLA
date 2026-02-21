@@ -11,10 +11,25 @@
 
 static constexpr float LOG_2_E = 1.44269504f;
 
-// Instantiation for tensor.data_ptr<cutlass::bfloat16_t>()
+// CRITICAL SECURITY FIX: Safe instantiation for tensor.data_ptr<cutlass::bfloat16_t>() with validation
 template<>
 inline cutlass::bfloat16_t* at::TensorBase::data_ptr<cutlass::bfloat16_t>() const {
-    return reinterpret_cast<cutlass::bfloat16_t*>(this->data_ptr());
+    void* raw_ptr = this->data_ptr();
+    if (raw_ptr == nullptr) {
+        throw std::runtime_error("Null tensor data pointer");
+    }
+    
+    // Validate alignment - bfloat16 requires 2-byte alignment
+    if (reinterpret_cast<uintptr_t>(raw_ptr) % alignof(cutlass::bfloat16_t) != 0) {
+        throw std::runtime_error("Tensor data not properly aligned for bfloat16");
+    }
+    
+    // Validate tensor dtype compatibility
+    if (this->dtype() != torch::kBFloat16) {
+        throw std::runtime_error("Tensor dtype must be bfloat16 for cutlass::bfloat16_t cast");
+    }
+    
+    return static_cast<cutlass::bfloat16_t*>(raw_ptr);
 }
 
 // A struct that holds the architecture information of the current GPU.
@@ -40,10 +55,18 @@ struct Arch {
     }
 };
 
-// Convert int64_t stride to int32_t, with overflow check.
+// CRITICAL SECURITY FIX: Convert int64_t stride to int32_t, with comprehensive overflow/underflow check
 inline int int64_stride_to_int(int64_t orig_stride) {
+    // Check for both overflow and underflow
     if (orig_stride > std::numeric_limits<int>::max()) {
-        TORCH_CHECK(false, "[FlashMLA] Stride exceeds int32 limit: ", orig_stride);
+        TORCH_CHECK(false, "[FlashMLA] Stride exceeds int32 maximum");
+    }
+    if (orig_stride < std::numeric_limits<int>::min()) {
+        TORCH_CHECK(false, "[FlashMLA] Stride below int32 minimum");
+    }
+    // Additional validation: stride should be reasonable for memory layout
+    if (orig_stride < -1000000000LL || orig_stride > 1000000000LL) {
+        TORCH_CHECK(false, "[FlashMLA] Stride value appears invalid");
     }
     return static_cast<int>(orig_stride);
 }
@@ -216,8 +239,8 @@ public:
                 }
             }
             fprintf(stderr, "\n");
-            Arch cur_gpu_arch = Arch();
-            fprintf(stderr, "Current GPU: %s, SM %d.%d with %d SMs\n", cur_gpu_arch.device_prop->name, cur_gpu_arch.major, cur_gpu_arch.minor, cur_gpu_arch.num_sms);
+            // CRITICAL SECURITY FIX: Remove sensitive system information disclosure
+            fprintf(stderr, "GPU architecture not supported for requested features.\n");
             fprintf(stderr, "This means that the dispatcher has chosen an implementation that does not support all required features. Maybe there is a bug in the dispatcher, or you have requested an invalid combination of features.\n");
             TORCH_CHECK(false, "The chosen implementation does not support all required features. See message above for details.");
         }

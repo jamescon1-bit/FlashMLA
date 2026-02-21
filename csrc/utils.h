@@ -1,13 +1,18 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
+#include <cuda_runtime.h>
 
 #define CHECK_CUDA(call)                                                                                  \
     do {                                                                                                  \
         cudaError_t status_ = call;                                                                       \
         if (status_ != cudaSuccess) {                                                                     \
-            fprintf(stderr, "CUDA error (%s:%d): %s\n", __FILE__, __LINE__, cudaGetErrorString(status_)); \
-            exit(1);                                                                              \
+            /* CRITICAL SECURITY FIX: Proper error handling without exposing system info */             \
+            fprintf(stderr, "CUDA error at %s:%d\n", __FILE__, __LINE__);                               \
+            /* Reset CUDA context before throwing */                                                     \
+            cudaDeviceReset();                                                                           \
+            throw std::runtime_error("CUDA operation failed");                                          \
         }                                                                                                 \
     } while(0)
 
@@ -17,8 +22,8 @@
 #define FLASH_ASSERT(cond)                                                                                \
     do {                                                                                                  \
         if (not (cond)) {                                                                                 \
-            fprintf(stderr, "Assertion failed (%s:%d): %s\n", __FILE__, __LINE__, #cond);                 \
-            exit(1);                                                                                      \
+            fprintf(stderr, "Assertion failed at %s:%d\n", __FILE__, __LINE__);                         \
+            throw std::runtime_error("Assertion failed");                                               \
         }                                                                                                 \
     } while(0)
 

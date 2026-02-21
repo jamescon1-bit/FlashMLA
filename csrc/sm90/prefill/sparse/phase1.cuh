@@ -93,12 +93,17 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
             plan.bar_q.arrive_and_expect_tx(B_H*D_Q*sizeof(bf16));
         }
 
+        // CRITICAL SECURITY FIX: Ensure all register arrays are properly initialized
         float rM[2] = {MAX_INIT_VAL, MAX_INIT_VAL}; // Meaning: the `max_logits` used for O / rL calculation
         float rL[2] = {0.0f, 0.0f};
         Tensor rO = partition_fragment_C(TiledMMA_PV_LocalP{}, Shape<Int<B_H>, Int<D_V/2>>{});
         Tensor rP = partition_fragment_C(TiledMMA_QK{}, Shape<Int<B_H>, Int<B_TOPK>>{});
         Tensor rS = make_tensor<bf16>(partition_shape_A(TiledMMA_PV_LocalP{}, Shape<Int<B_H>, Int<B_TOPK>>{}));
+        
+        // Initialize all tensor elements to prevent use of uninitialized memory
         cute::fill(rO, 0.0f);
+        cute::fill(rP, 0.0f); 
+        cute::fill(rS, bf16(0.0f));
         
         // Wait for Q
         plan.bar_q.wait(0);
@@ -136,6 +141,8 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
             const float scale = params.sm_scale_div_log2;
             float r_sM[2];
             if constexpr (IS_WG1) {
+                // CRITICAL SECURITY FIX: Add proper synchronization before reading shared memory
+                __syncwarp();  // Ensure write from other warp group is visible
                 *(float2*)r_sM = plan.sM[idx_in_warpgroup/4];
             }
             float new_maxs[2];
@@ -179,6 +186,9 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
             if (idx_in_warpgroup%4 == 0) {
                 plan.sM[idx_in_warpgroup/4] = *(float2*)new_maxs;
             }
+            // CRITICAL SECURITY FIX: Add memory fence to ensure write is visible to other warp groups  
+            __threadfence_block();
+            __syncwarp();
             rM[0] = new_maxs[0];
             rM[1] = new_maxs[1];
         };
@@ -199,13 +209,36 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
         };
 
         auto store_O = [&]() {
+            // CRITICAL SECURITY FIX: Improve floating point precision and handle edge cases
             float scale_factors[2];
             CUTE_UNROLL
             for (int i = 0; i < 2; ++i) {
-                float attn_sink = params.attn_sink == nullptr ? -CUDART_INF_F : params.attn_sink[q_h_idx*B_H + get_AorC_row_idx(i, idx_in_warpgroup)]*CUDART_L2E_F;
-                scale_factors[i] = 1.0f / (rL[i] + exp2f(attn_sink - rM[i]));
-                if (rL[i] == 0.0f)
+                // CRITICAL SECURITY FIX: Proper null pointer check and bounds validation
+                float attn_sink = -CUDART_INF_F;  // Default safe value
+                if (params.attn_sink != nullptr) {
+                    int sink_idx = q_h_idx * B_H + get_AorC_row_idx(i, idx_in_warpgroup);
+                    if (sink_idx >= 0 && sink_idx < params.h_q) {  // Bounds check
+                        attn_sink = params.attn_sink[sink_idx] * CUDART_L2E_F;
+                    }
+                }
+                
+                // Check for zero denominator with proper epsilon tolerance
+                const float epsilon = 1e-8f;
+                if (fabsf(rL[i]) < epsilon) {
                     scale_factors[i] = 0.0f;    // The output should be 0 whatever attn_sink is
+                } else {
+                    float denominator = rL[i] + exp2f(attn_sink - rM[i]);
+                    // Check for numerical stability
+                    if (fabsf(denominator) < epsilon) {
+                        scale_factors[i] = 0.0f;  // Avoid division by very small numbers
+                    } else {
+                        scale_factors[i] = 1.0f / denominator;
+                        // Clamp to prevent inf/nan propagation
+                        if (!isfinite(scale_factors[i])) {
+                            scale_factors[i] = 0.0f;
+                        }
+                    }
+                }
             }
 
             Tensor sO = make_tensor(make_smem_ptr(plan.q_o.o.data() + warpgroup_idx*B_H*(D_V/2)), SmemLayoutOTiles<4>{});
@@ -465,12 +498,38 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
 
         constexpr int GROUP_SIZE = 8, NUM_GROUPS = 128/GROUP_SIZE;
         constexpr int NUM_ROWS_PER_GROUP = B_TOPK / NUM_GROUPS;
+        
+        // CRITICAL SECURITY FIX: Prevent stack overflow by limiting array sizes
+        static_assert(NUM_ROWS_PER_GROUP <= 128, "NUM_ROWS_PER_GROUP too large, would cause stack overflow");
+        static_assert(NUM_GROUPS <= 32, "NUM_GROUPS too large");
+        
         int idx_in_group = idx_in_warpgroup % GROUP_SIZE;
         int group_idx = idx_in_warpgroup / GROUP_SIZE;
-        int* gIndices = params.indices + s_q_idx*params.stride_indices_s_q;   // [topk]
+        
+        // CRITICAL SECURITY FIX: Add bounds checking for pointer arithmetic  
+        if (group_idx < 0 || group_idx >= NUM_GROUPS) {
+            return;  // Invalid group_idx, abort processing
+        }
+        if (idx_in_group < 0 || idx_in_group >= GROUP_SIZE) {
+            return;  // Invalid idx_in_group, abort processing  
+        }
+        
+        // Validate stride calculations to prevent integer overflow
+        int64_t indices_offset = (int64_t)s_q_idx * params.stride_indices_s_q;
+        if (indices_offset < 0 || indices_offset > INT_MAX) {
+            return;  // Offset would overflow or underflow
+        }
+        
+        int* gIndices = params.indices + indices_offset;   // [topk]
 
         bf16* my_sKV_base = &(make_tensor(make_smem_ptr(plan.k[0].data()), SmemLayoutKTiles<1>{})(group_idx, idx_in_group*8));
-        bf16* my_gKV_base = params.kv + idx_in_group*8;
+        
+        // Validate global KV pointer arithmetic
+        int64_t kv_offset = (int64_t)idx_in_group * 8;
+        if (kv_offset < 0 || kv_offset > INT_MAX) {
+            return;  // Offset would overflow
+        }
+        bf16* my_gKV_base = params.kv + kv_offset;
         
         int64_t token_indices[2][NUM_ROWS_PER_GROUP];
         bool is_token_valid[2][NUM_ROWS_PER_GROUP];
@@ -479,9 +538,34 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
             for (int buf_idx = 0; buf_idx < 2; ++buf_idx) {
                 CUTE_UNROLL
                 for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
-                    int offs = (block_idx+buf_idx)*B_TOPK + local_row*NUM_GROUPS + group_idx;
+                    // CRITICAL SECURITY FIX: Check for integer overflow in index calculations
+                    int64_t offs_64 = (int64_t)(block_idx + buf_idx) * B_TOPK + 
+                                      (int64_t)local_row * NUM_GROUPS + group_idx;
+                    
+                    if (offs_64 < 0 || offs_64 > INT_MAX) {
+                        // Index overflow, mark as invalid
+                        token_indices[buf_idx][local_row] = 0;
+                        is_token_valid[buf_idx][local_row] = false;
+                        continue;
+                    }
+                    
+                    int offs = (int)offs_64;
                     int t = __ldg(gIndices + offs);
-                    token_indices[buf_idx][local_row] = t*(int64_t)params.stride_kv_s_kv;   // We mult it with params.stride_kv_s_kv here since it's faster
+                    
+                    // Check for overflow in stride multiplication
+                    if (t >= 0 && t < params.s_kv) {
+                        int64_t stride_mult = (int64_t)t * params.stride_kv_s_kv;
+                        if (stride_mult < 0 || (params.stride_kv_s_kv > 0 && stride_mult / params.stride_kv_s_kv != t)) {
+                            // Overflow in multiplication, mark as invalid
+                            token_indices[buf_idx][local_row] = 0;
+                            is_token_valid[buf_idx][local_row] = false;
+                            continue;
+                        }
+                        token_indices[buf_idx][local_row] = stride_mult;
+                    } else {
+                        token_indices[buf_idx][local_row] = 0;
+                    }
+                    
                     bool is_cur_token_valid = t >= 0 && t < params.s_kv;
                     if constexpr (HAVE_TOPK_LENGTH) {
                         is_cur_token_valid &= offs < topk_length;

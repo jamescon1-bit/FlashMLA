@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 from datetime import datetime
 import subprocess
+import shlex
 
 from setuptools import setup, find_packages
 
@@ -26,9 +27,38 @@ def get_arch_flags():
     # Check NVCC Version
     # NOTE The "CUDA_HOME" here is not necessarily from the `CUDA_HOME` environment variable. For more details, see `torch/utils/cpp_extension.py`
     assert CUDA_HOME is not None, "PyTorch must be compiled with CUDA support"
-    nvcc_version = subprocess.check_output(
-        [os.path.join(CUDA_HOME, "bin", "nvcc"), '--version'], stderr=subprocess.STDOUT
-    ).decode('utf-8')
+    
+    # CRITICAL SECURITY FIX: Validate CUDA_HOME path to prevent command injection
+    cuda_home_path = Path(CUDA_HOME).resolve()
+    if not cuda_home_path.exists():
+        raise RuntimeError(f"CUDA_HOME path does not exist: {cuda_home_path}")
+    
+    nvcc_path = cuda_home_path / "bin" / "nvcc"
+    if not nvcc_path.exists():
+        raise RuntimeError(f"nvcc not found at: {nvcc_path}")
+    
+    # Ensure nvcc_path is absolute and doesn't contain suspicious characters
+    nvcc_path_str = str(nvcc_path)
+    if not nvcc_path.is_absolute():
+        raise RuntimeError(f"nvcc path must be absolute: {nvcc_path_str}")
+    
+    # Additional path validation to prevent injection
+    allowed_chars = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/_.-')
+    if not all(c in allowed_chars for c in nvcc_path_str):
+        raise RuntimeError(f"nvcc path contains suspicious characters: {nvcc_path_str}")
+    
+    try:
+        # Use secure subprocess execution with proper argument escaping
+        nvcc_version = subprocess.check_output(
+            [nvcc_path_str, '--version'], 
+            stderr=subprocess.STDOUT,
+            timeout=30,  # Add timeout to prevent hanging
+            text=True
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("nvcc --version command timed out")
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"nvcc --version failed: {e}")
     nvcc_version_number = nvcc_version.split('release ')[1].split(',')[0].strip()
     major, minor = map(int, nvcc_version_number.split('.'))
     print(f'Compiling using NVCC {major}.{minor}')
@@ -49,7 +79,17 @@ def get_nvcc_thread_args():
     nvcc_threads = os.getenv("NVCC_THREADS") or "32"
     return ["--threads", nvcc_threads]
 
-subprocess.run(["git", "submodule", "update", "--init", "csrc/cutlass"])
+# CRITICAL SECURITY FIX: Secure git subprocess execution
+try:
+    subprocess.run(
+        ["git", "submodule", "update", "--init", "csrc/cutlass"], 
+        timeout=300,  # 5 minute timeout
+        check=True
+    )
+except subprocess.TimeoutExpired:
+    raise RuntimeError("git submodule update timed out")
+except subprocess.CalledProcessError as e:
+    raise RuntimeError(f"git submodule update failed: {e}")
 
 this_dir = os.path.dirname(os.path.abspath(__file__))
 
@@ -135,8 +175,8 @@ ext_modules.append(
 
 try:
     cmd = ['git', 'rev-parse', '--short', 'HEAD']
-    rev = '+' + subprocess.check_output(cmd).decode('ascii').rstrip()
-except Exception as _:
+    rev = '+' + subprocess.check_output(cmd, timeout=10, text=True).rstrip()
+except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
     now = datetime.now()
     date_time_str = now.strftime("%Y-%m-%d-%H-%M-%S")
     rev = '+' + date_time_str

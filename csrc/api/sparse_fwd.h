@@ -166,13 +166,37 @@ static std::vector<at::Tensor> sparse_attn_prefill_interface(
     KU_CHECK_CONTIGUOUS(lse);
     KU_CHECK_CONTIGUOUS(max_logits);
 
+    // CRITICAL SECURITY FIX: Validate tensor data pointers and sizes before casting
+    void* q_ptr = q.data_ptr();
+    void* kv_ptr = kv.data_ptr();
+    void* indices_ptr = indices.data_ptr();
+    
+    if (q_ptr == nullptr || kv_ptr == nullptr || indices_ptr == nullptr) {
+        TORCH_CHECK(false, "Tensor data pointers cannot be null");
+    }
+    
+    // Validate tensor sizes match expected element counts
+    int64_t expected_q_elements = (int64_t)s_q * h_q * d_qk;
+    int64_t expected_kv_elements = (int64_t)s_kv * h_kv * d_qk;  
+    int64_t expected_indices_elements = (int64_t)s_q * h_kv * topk;
+    
+    if (q.numel() != expected_q_elements) {
+        TORCH_CHECK(false, "q tensor size mismatch: expected ", expected_q_elements, ", got ", q.numel());
+    }
+    if (kv.numel() != expected_kv_elements) {
+        TORCH_CHECK(false, "kv tensor size mismatch: expected ", expected_kv_elements, ", got ", kv.numel());
+    }
+    if (indices.numel() != expected_indices_elements) {
+        TORCH_CHECK(false, "indices tensor size mismatch: expected ", expected_indices_elements, ", got ", indices.numel());
+    }
+
     SparseAttnFwdParams params = {
         s_q, s_kv, h_q, h_kv, d_qk, d_v, topk,
         sm_scale, sm_scale * LOG_2_E,
 
-        (bf16*)q.data_ptr(),
-        (bf16*)kv.data_ptr(),
-        (int*)indices.data_ptr(),
+        (bf16*)q_ptr,
+        (bf16*)kv_ptr,
+        (int*)indices_ptr,
         ku::get_optional_tensor_ptr<float>(attn_sink),
         ku::get_optional_tensor_ptr<int>(topk_length),
 
@@ -218,15 +242,32 @@ static std::vector<at::Tensor> sparse_attn_prefill_interface(
             Fwd_Sm100_Head64_Impl fwd_impl;
             fwd_impl.run(params, required_features);
         } else if (h_q == 128) {
+            // CRITICAL SECURITY FIX: Improved implementation selection logic to prevent wrong kernel usage
             Fwd_Sm100_Head128_Small_TopK_Impl small_topk_impl;
             Fwd_Sm100_Head128_Impl regular_impl;
-            bool use_small_topk_impl = false;
-            if (
-                (topk <= 1280 && small_topk_impl.check_if_all_features_are_supported(required_features)) ||
-                !regular_impl.check_if_all_features_are_supported(required_features)
-            ) {
-                use_small_topk_impl = true;
+            
+            bool small_topk_supported = small_topk_impl.check_if_all_features_are_supported(required_features);
+            bool regular_supported = regular_impl.check_if_all_features_are_supported(required_features);
+            
+            // Validate that at least one implementation supports required features
+            if (!small_topk_supported && !regular_supported) {
+                TORCH_CHECK(false, "No available implementation supports the required features");
             }
+            
+            bool use_small_topk_impl = false;
+            
+            // Priority logic: prefer small_topk for appropriate workloads, but ensure correctness
+            if (topk <= 1280 && small_topk_supported) {
+                use_small_topk_impl = true;
+            } else if (regular_supported) {
+                use_small_topk_impl = false;
+            } else if (small_topk_supported) {
+                // Fall back to small_topk even if topk > 1280, if it's the only option
+                use_small_topk_impl = true;
+            } else {
+                TORCH_CHECK(false, "Internal error: no valid implementation found");
+            }
+            
             if (use_small_topk_impl) {
                 small_topk_impl.run(params, required_features);
             } else {
